@@ -1,11 +1,14 @@
 use std::collections::HashSet;
 use std::error::Error;
-use libp2p::{floodsub::{Floodsub, FloodsubEvent, Topic}, mdns, noise, SwarmBuilder, tcp, yamux, PeerId, Swarm};
+use std::time::Duration;
+use libp2p::{floodsub::{Floodsub, FloodsubEvent, Topic}, mdns, noise, SwarmBuilder, tcp, yamux, PeerId, Swarm, Multiaddr};
 use libp2p::futures::channel::mpsc;
 use libp2p::futures::channel::mpsc::UnboundedSender;
 use libp2p::futures::StreamExt;
 use libp2p::identity::Keypair;
+use libp2p::multiaddr::Protocol;
 use libp2p::swarm::{NetworkBehaviour, SwarmEvent};
+use libp2p::swarm::dial_opts::DialOpts;
 use log::{error, info};
 use once_cell::sync::Lazy;
 use serde::{Serialize, Deserialize};
@@ -77,14 +80,15 @@ async fn main() -> AppResult<()> {
                 flood_sub,
                 mdns: mdns::tokio::Behaviour::new(
                     mdns::Config {
-                        ttl: std::time::Duration::from_secs(10),  // Fixed: Custom config for better discovery
-                        query_interval: std::time::Duration::from_secs(5),
+                        ttl: Duration::from_secs(60),
+                        query_interval: Duration::from_secs(5),
                         ..Default::default()
                     },
                     PEER_ID.clone(),
                 )?,
             })
         })?
+        .with_swarm_config(|cfg| cfg.with_idle_connection_timeout(Duration::from_secs(60)))
         .build();
     swarm.listen_on("/ip4/0.0.0.0/tcp/0".parse()?)?;  // Fixed: Added listen_on for networking
     info!("Listen on called");
@@ -105,27 +109,51 @@ async fn main() -> AppResult<()> {
                     _ => {}
                 }
             },
-            response = response_rcv.recv() => {
-                if let Ok(response) = response {  // Fixed: Handle unbounded recv
+            response = response_rcv.next() => {
+                if let Some(response) = response {
                     let json = serde_json::to_string(&response).expect("can jsonify response");
                     swarm.behaviour_mut().flood_sub.publish(TOPIC.clone(), json.into_bytes());
                 }
             },
             event = swarm.select_next_some() => match event {
                 SwarmEvent::Behaviour(RecipeBehaviourEvent::Mdns(mdns::Event::Discovered(list))) => {
+                    let mut dialed = HashSet::new();
                     for (peer_id, addr) in list {
                         info!("mDNS discovered peer: {}", peer_id);
-                        swarm.behaviour_mut().flood_sub.add_node_to_partial_view(peer_id);
-                        if let Err(e) = swarm.dial(addr) {
-                            error!("Failed to dial {}: {}", peer_id, e);
+                        if !swarm.is_connected(&peer_id) && dialed.insert(peer_id.clone()) {
+                            let mut addrs = Vec::new();
+                            if let Some(lb) = loopback_addr(&addr) {
+                                addrs.push(lb);
+                            }
+                            addrs.push(addr);
+                            info!("Dialing {} via {} addresses", peer_id, addrs.len());
+                            let opts = DialOpts::peer_id(peer_id).addresses(addrs).build();
+                            if let Err(e) = swarm.dial(opts) {
+                                error!("Failed to dial: {}", e);
+                            }
                         }
                     }
                 }
                 SwarmEvent::Behaviour(RecipeBehaviourEvent::Mdns(mdns::Event::Expired(list))) => {
                     for (peer_id, _addr) in list {
                         info!("mDNS expired peer: {}", peer_id);
+                    }
+                }
+                SwarmEvent::ConnectionEstablished { peer_id, .. } => {
+                    info!("Connection established with: {}", peer_id);
+                    swarm.behaviour_mut().flood_sub.add_node_to_partial_view(peer_id);
+                }
+                SwarmEvent::ConnectionClosed { peer_id, num_established, cause, .. } => {
+                    info!("Connection closed with: {} (cause: {:?}, remaining: {})", peer_id, cause, num_established);
+                    if num_established == 0 {
                         swarm.behaviour_mut().flood_sub.remove_node_from_partial_view(&peer_id);
                     }
+                }
+                SwarmEvent::OutgoingConnectionError { peer_id, error, .. } => {
+                    error!("Outgoing connection error to {:?}: {}", peer_id, error);
+                }
+                SwarmEvent::IncomingConnectionError { error, .. } => {
+                    error!("Incoming connection error: {}", error);
                 }
                 SwarmEvent::Behaviour(RecipeBehaviourEvent::FloodSub(msg)) => {
                     match msg {
@@ -303,6 +331,13 @@ async fn write_local_recipes(recipes: &Recipes) -> AppResult<()> {
     let json = serde_json::to_string(recipes)?;
     tokio::fs::write(STORAGE_FILE_PATH, json).await?;
     Ok(())
+}
+
+fn loopback_addr(addr: &Multiaddr) -> Option<Multiaddr> {
+    let port = addr.iter().find_map(|p| {
+        if let Protocol::Tcp(port) = p { Some(port) } else { None }
+    })?;
+    format!("/ip4/127.0.0.1/tcp/{}", port).parse().ok()
 }
 
 fn respond_with_public_recipes(sender: UnboundedSender<ListResponse>, receiver: String)  {  // Fixed: Use UnboundedSender
